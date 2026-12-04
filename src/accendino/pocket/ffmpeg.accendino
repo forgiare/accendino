@@ -15,7 +15,7 @@ include('openh264')
 ffmpeg_pkgDeps = {
     UBUNTU_LIKE: ['libavcodec-dev', 'libavfilter-dev', 'libavformat-dev', 'libavutil-dev', 'libswscale-dev',
                       'libavdevice-dev', 'libpostproc-dev'],
-    REDHAT_LIKE: ['libavcodec-free-devel', 'libswscale-free-devel'],
+    REDHAT_LIKE: ['libavcodec-free-devel', 'libavfilter-free-devel', 'libavutil-free-devel', 'libswscale-free-devel'],
     'FreeBSD': ['ffmpeg'],
 }
 

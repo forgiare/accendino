@@ -7,6 +7,10 @@
 * `CargoBuildArtifact` has a `mode`: `install` (the default, `cargo install`), `capi` (cargo-c, as `capi=True`) and `workspace`, one `cargo build` of the packages of a workspace (`packages`) then their binaries and cdylib libraries installed, in other directories with `installs` and with other files (`extraInstalls`, using `{cargo_outdir}`)
 * `CargoBuildArtifact`: `cargoRunDir` is where cargo runs (`'{srcdir}'` to use the `.cargo/config.toml` of the sources), and the `extraEnv` values can use the format strings (`{prefix}`, ...)
 
+### Fixes
+
+* `ffmpeg.accendino`: libavfilter and libavutil development packages on Fedora / Redhat
+
 ## 0.6.4
 
 ### New features
