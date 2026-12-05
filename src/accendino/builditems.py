@@ -599,6 +599,49 @@ class BuildArtifact(DepsBuildArtifact):
         ''' called when the prepare commands are going to run, settingsChanged is True when the environment or the
             commands differ from the ones of the last successful prepare '''
 
+    def stagedInstallCmds(self, _config, destdir: str) -> T.Optional[T.List[T.Tuple[T.List[str], str, str]]]:
+        ''' the commands installing the artifact under destdir instead of the root directory, like DESTDIR does: the
+            files of {prefix}/bin go in <destdir>/{prefix}/bin. The artifact must have been prepared (that sets its
+            build commands). Returns None when the artifact can't do it.
+
+            By default these are the install commands of build_cmds (the ones whose description starts with
+            'installing'), run with the environment of stagedInstallEnv(). cmake --install, meson install and the
+            Makefiles of autotools follow DESTDIR, make is also given DESTDIR (and INSTALL_ROOT for qmake) as
+            arguments, as some Makefiles set it (OpenSSL's for instance)
+        '''
+        ret = []
+        for cmd, path, cmddoc in self.build_cmds:
+            if not cmddoc.startswith('installing'):
+                continue
+
+            if cmd and os.path.basename(str(cmd[0])) in ('make', 'gmake',):
+                cmd = list(cmd) + [f'DESTDIR={destdir}', f'INSTALL_ROOT={destdir}']
+            ret.append((cmd, path, f'{cmddoc} in {destdir}'))
+        return ret
+
+    def stagedInstallEnv(self, destdir: str) -> T.Dict[str, str]:
+        ''' environment variables added to the ones of the artifact when running stagedInstallCmds() '''
+        return {'DESTDIR': destdir, 'INSTALL_ROOT': destdir}
+
+    def stagedInstall(self, config, destdir: str) -> bool:
+        ''' installs the artifact under destdir (see stagedInstallCmds()), it is prepared first if it wasn't by this
+            run (with --resume-from after it for instance) '''
+        if not self.build_cmds and not self.prepare(config):
+            logging.error(f'unable to prepare {self.name}')
+            return False
+
+        cmds = self.stagedInstallCmds(config, destdir)
+        if cmds is None:
+            logging.error(f'{self.name} can not be installed in a staging directory')
+            return False
+        if not cmds:
+            logging.warning(f'{self.name} has no install command')
+            return True
+
+        (env, _xkeys) = self._computeEnv(config, self.extraEnv)
+        env.update(self.stagedInstallEnv(destdir))
+        return self.runCommands(cmds, env, config)
+
     def createBuiltFile(self) -> bool:
         try:
             with open(self.builtFile, "wt", encoding='utf8') as f:
@@ -1417,6 +1460,25 @@ class CargoBuildArtifact(BuildArtifact):
             (cmd + opts + self.cargoOpts, self.cargoRunDir, 'building and installing')
         ]
         return BuildArtifact.prepare(self, config)
+
+    def stagedInstallCmds(self, _config, destdir: str) -> T.Optional[T.List[T.Tuple[T.List[str], str, str]]]:
+        ''' cargo doesn't follow DESTDIR: cargo install gets <destdir>{prefix} as root, cargo cinstall --destdir and the
+            installs of a workspace are done in <destdir>/<directory> '''
+        ret = []
+        for cmd, path, cmddoc in self.build_cmds:
+            cmd = list(cmd)
+            if self.mode == 'workspace':
+                if not cmddoc.startswith('installing in'):
+                    continue
+                # [python, '-c', script, destinationDirectory, files...]
+                cmd[3] = destdir + cmd[3]
+            elif self.capi:
+                cmd += ['--destdir', destdir]
+            else:
+                rootIndex = cmd.index('--root') + 1
+                cmd[rootIndex] = destdir + '{prefix_posix}'
+            ret.append((cmd, path, f'installing in {destdir}'))
+        return ret
 
     def _cargoMetadata(self, config, manifest: str):
         ''' returns the metadata of the workspace (cargo metadata --no-deps), None on error '''

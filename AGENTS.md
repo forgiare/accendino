@@ -56,6 +56,8 @@ Everything lives under `src/accendino/`:
   upstream actually moved; `--refresh` (`AccendinoConfig.refresh`) unconditionally drops them for the
   explicitly requested targets via `BuildArtifact.forceRebuild()`.
   An artifact can give environment variables to the ones depending on it with `exportedEnv()`.
+  **`packaging.py`** has `PackageArtifact`: a `.deb` of the files the artifacts install again in a staging directory
+  (`BuildArtifact.stagedInstallCmds()`, DESTDIR like), with dependencies from `dpkg-shlibdeps`.
   **`qtinstaller.py`** has `QtInstaller()`: Qt from platform
   packages, or installed by aqtinstall in the tools directory (`AqtQtArtifact`, exporting `CMAKE_PREFIX_PATH`,
   `QT_HOST_PATH`...).

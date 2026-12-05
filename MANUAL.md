@@ -369,6 +369,8 @@ Specific build artifacts objects and their signatures:
     ```
 * `QtInstaller(name: str, deps=[], flavor=6, version='latest', modules=[], provides=[], pkgs={}, aqtArch=None, aqtVersion='3.3.0')`:
     Qt, see [Qt](#qt)
+* `PackageArtifact(name: str, deps, packageName=None, version=None, maintainer=None, description=None, ...)`: a binary
+    package of the files installed by other artifacts, see [Binary packages](#binary-packages)
 
 ### Customizing build artifacts
 
@@ -431,6 +433,81 @@ compilation.
 Programs installed in the prefix don't have an RPATH to the aqt Qt: run them with `LD_LIBRARY_PATH` (Linux), or use
 Qt's deployment tools.
 
+
+## Binary packages
+
+`PackageArtifact` makes a binary package of the files installed by other artifacts, only `.deb` packages for Debian
+and Ubuntu for now (built on the target distribution, without cross compilation):
+
+```python
+ARTIFACTS += [
+    PackageArtifact('ogon-deb', ['ogon'], includeDeps=True,
+        packageName='ogon', version='1.0.0', revision='1',
+        maintainer='Me <me@example.com>',
+        description='the ogon RDP server\nThe RDP server and its libraries.',
+        depends={'Ubuntu|Debian': ['xkb-data']},
+        scripts={'postinst': 'systemctl daemon-reload || true\n'}),
+]
+```
+
+```console
+accendino --prefix=/opt/ogon --targets=ogon-deb ogon.accendino
+```
+
+The artifacts are built as usual, then installed again in a staging directory, like with `DESTDIR`: the files of
+`{prefix}/bin` go in `<staging>/{prefix}/bin`. So `--prefix` must be where the package installs them, `/opt/<project>`
+avoids conflicts with the packages of the distribution (that you may have rebuilt from sources), but then the
+programs need an RPATH to find the libraries of the prefix (`CMAKE_INSTALL_RPATH`, meson's `install_rpath`, ...) or an
+`ld.so.conf.d` file.
+
+* `deps` are the artifacts to package, with `includeDeps=True` the artifacts they depend on (recursively) are packaged
+  too. Artifacts that come from platform packages (that are only dependencies) are skipped, so with the
+  `fromSources` options you choose what's built and packaged, and what the package depends on;
+* `files` packages only some of the installed files, `excludeFiles` leaves some out: globs over the installed paths
+  (`*` also matches `/`) or directories (what's below them), with the format strings (`{prefix}/bin/app-*`,
+  `{prefix}/include`). So an artifact can make several packages, see below. A pattern of `files` that matches
+  nothing is a warning, a package without any file an error;
+* the dependencies of the package are computed by `dpkg-shlibdeps` from the programs and libraries of the package,
+  `depends` adds other ones, as [platform packages dependencies](#platform-packages-dependencies) (the entry with
+  the distribution version wins over the one without). `{version}` in them is the version of the package, for the
+  packages made together (`ogon (= {version})`). A library found in the prefix but not packaged makes
+  `dpkg-shlibdeps` fail: package the artifact that installs it (`includeDeps`);
+* the version of the package is `<version>-<revision>~<distrib><distribVersion>` (`1.0.0-1~ubuntu24.04`), so that
+  packages for several distributions can go in the same repository. `distribSuffix=False` removes the suffix, a
+  string replaces it (`distribSuffix='bookworm'`);
+* `controlFields` gives other fields of the control file (`Conflicts`, `Provides`, `Homepage`...), `scripts` the
+  maintainer scripts (`preinst`, `postinst`, `prerm`, `postrm`), started with `#!/bin/sh` and `set -e` if they don't
+  have a `#!` line, `section` and `priority` their fields (`misc` and `optional`);
+* the files in `/etc` and `{prefix}/etc` are configuration files (dpkg keeps them when they were modified), an
+  `ldconfig` trigger is added when the package has libraries and the prefix is `/usr` or `/usr/local`;
+* the programs and libraries of a release build are stripped (`strip=False` keeps their symbols), the files are
+  owned by root and not writable by the group and the others;
+* the package is written in the `dist` directory of the project (`outputDir` to change it, it can use the format
+  strings), as `<packageName>_<version>_<arch>.deb`. It is built again when one of the packaged artifacts is
+  rebuilt or when the settings of the package change.
+
+Several packages from the same artifacts, the development files apart:
+
+```python
+ogon_devFiles = ['{prefix}/include', '{prefix}/{libdir}/pkgconfig']
+ARTIFACTS += [
+    PackageArtifact('ogon-deb', ['ogon'], packageName='ogon', excludeFiles=ogon_devFiles, ...),
+    PackageArtifact('ogon-dev-deb', ['ogon'], packageName='ogon-dev', files=ogon_devFiles,
+        depends={'Ubuntu|Debian': ['ogon (= {version})']}, ...),
+]
+```
+
+Each package stages the artifacts again, then keeps its files. A library must be in the package of the programs
+linking with it (`dpkg-shlibdeps` only finds the libraries of the package), and two packages must not have the same
+file (dpkg refuses to install the second one).
+
+The staged install runs the install commands of the artifacts with `DESTDIR` set (and `INSTALL_ROOT` for qmake), `make`
+also gets them on its command line as some Makefiles set `DESTDIR`. `CargoBuildArtifact` installs with `--root`,
+`--destdir` or in the staging directory. An artifact class can change how it's done with
+`stagedInstallCmds(config, destdir)` and `stagedInstallEnv(destdir)`.
+
+`tests/packaging/packaging.accendino` packages a cmake library and program, a meson program using the library, and
+the data of a Makefile.
 
 ## Tools for the build machine
 Some artifacts produce programs that are run during the build of others: `protoc` generates code from `.proto` files,

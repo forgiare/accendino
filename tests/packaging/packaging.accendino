@@ -1,0 +1,50 @@
+# End to end test of PackageArtifact: a cmake library and program, a meson program linking with the library and a
+# Makefile setting DESTDIR (like OpenSSL's), packaged in a .deb, and the development files of the library in
+# another one (files / excludeFiles)
+#
+#   accendino --prefix=/opt/acctest packaging.accendino
+#
+# options:
+#   * packaging.version: the version of the package (1.0.0 by default)
+#   * packaging.cargo: also package a rust program built with cargo install (off by default)
+
+packaging_cmakeDir = findAsset('src-cmake', 'CMakeLists.txt')[:-len('/CMakeLists.txt')]
+packaging_mesonDir = findAsset('src-meson', 'meson.build')[:-len('/meson.build')]
+packaging_makeDir = findAsset('src-make', 'Makefile')[:-len('/Makefile')]
+packaging_deps = ['accmeson', 'accmake']
+packaging_devFiles = ['{prefix}/include', '{prefix}/{libdir}/pkgconfig']
+
+if getOption('packaging.cargo', False):
+    packaging_deps.append('acccargo')
+    ARTIFACTS += [
+        CargoBuildArtifact('acccargo', [],
+            LocalSource(findAsset('src-cargo', 'Cargo.toml')[:-len('/Cargo.toml')], True)),
+    ]
+
+ARTIFACTS += [
+    CMakeBuildArtifact('acchello', [], LocalSource(packaging_cmakeDir, True),
+        pkgs={'Ubuntu|Debian': ['zlib1g-dev'], 'Fedora|Redhat': ['zlib-devel']}),
+
+    MesonBuildArtifact('accmeson', ['acchello'], LocalSource(packaging_mesonDir, True)),
+
+    CustomCommandBuildArtifact('accmake', [], LocalSource(packaging_makeDir, True),
+        prepare_cmds=[['sh', '-c', 'sed "s|^PREFIX=.*|PREFIX={prefix}|" {srcdir}/Makefile > Makefile && cp {srcdir}/data.txt .']],
+        build_target='all', install_target='install'),
+
+    PackageArtifact('acctest-deb', packaging_deps, includeDeps=True,
+        packageName='acctest', version=getOption('packaging.version', '1.0.0'),
+        maintainer='Accendino tests <accendino@example.com>',
+        description='accendino packaging test\nA library, two programs and some data.',
+        depends={'Ubuntu|Debian': ['base-files']},
+        scripts={'postinst': 'echo acctest installed\n'},
+        excludeFiles=packaging_devFiles),
+
+    PackageArtifact('acctest-dev-deb', ['acchello'],
+        packageName='acctest-dev', version=getOption('packaging.version', '1.0.0'),
+        maintainer='Accendino tests <accendino@example.com>',
+        description='accendino packaging test, development files\nThe header and pkg-config file of the library.',
+        depends={'Ubuntu|Debian': ['acctest (= {version})']},
+        files=packaging_devFiles),
+]
+
+DEFAULT_TARGETS = 'acctest-deb,acctest-dev-deb'

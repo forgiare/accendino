@@ -20,6 +20,7 @@ from accendino.utils import ConditionalDep, DepsAdjuster, checkVersionCondition,
 from accendino.toolchain import getToolchain, CROSS_FILE_DIR
 from accendino.machine import Machine, NATIVE_PREFIX
 from accendino.qtinstaller import QtInstaller
+from accendino.packaging import PackageArtifact
 
 
 
@@ -374,6 +375,7 @@ class AccendinoConfig:
             'CustomCommandBuildArtifact': CustomCommandBuildArtifact,
             'CargoBuildArtifact': CargoBuildArtifact,
             'QtInstaller': QtInstaller,
+            'PackageArtifact': PackageArtifact,
             'BuildArtifact': BuildArtifact,
             'include': includeFn,
             'findAsset': findAssetFn,

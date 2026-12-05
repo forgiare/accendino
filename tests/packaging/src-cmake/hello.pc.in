@@ -1,0 +1,9 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+libdir=@CMAKE_INSTALL_FULL_LIBDIR@
+includedir=@CMAKE_INSTALL_FULL_INCLUDEDIR@
+
+Name: hello
+Description: accendino packaging test library
+Version: 1.0.0
+Libs: -L${libdir} -lhello
+Cflags: -I${includedir}
