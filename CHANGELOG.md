@@ -13,6 +13,7 @@
 ### Fixes
 
 * `ffmpeg.accendino`: libavfilter and libavutil development packages on Fedora / Redhat
+* `ffmpeg.accendino`: no `libpostproc-dev` from Ubuntu 26.04 (FFmpeg 8.0 has no libpostproc)
 
 ## 0.6.4
 
