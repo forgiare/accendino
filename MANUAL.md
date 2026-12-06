@@ -436,16 +436,17 @@ Qt's deployment tools.
 
 ## Binary packages
 
-`PackageArtifact` makes a binary package of the files installed by other artifacts, only `.deb` packages for Debian
-and Ubuntu for now (built on the target distribution, without cross compilation):
+`PackageArtifact` makes a binary package of the files installed by other artifacts: a `.deb` for Debian and Ubuntu,
+a `.rpm` for Fedora and Redhat (and its clones). It is built on the target distribution, without cross compilation,
+`packageFormat` is `auto` (from the distribution), `deb` or `rpm`:
 
 ```python
 ARTIFACTS += [
     PackageArtifact('ogon-deb', ['ogon'], includeDeps=True,
         packageName='ogon', version='1.0.0', revision='1',
-        maintainer='Me <me@example.com>',
+        maintainer='Me <me@example.com>', packageLicense='Apache-2.0',
         description='the ogon RDP server\nThe RDP server and its libraries.',
-        depends={'Ubuntu|Debian': ['xkb-data']},
+        depends={'Ubuntu|Debian': ['xkb-data'], 'Fedora|Redhat': ['xkeyboard-config']},
         scripts={'postinst': 'systemctl daemon-reload || true\n'}),
 ]
 ```
@@ -467,24 +468,37 @@ programs need an RPATH to find the libraries of the prefix (`CMAKE_INSTALL_RPATH
   (`*` also matches `/`) or directories (what's below them), with the format strings (`{prefix}/bin/app-*`,
   `{prefix}/include`). So an artifact can make several packages, see below. A pattern of `files` that matches
   nothing is a warning, a package without any file an error;
-* the dependencies of the package are computed by `dpkg-shlibdeps` from the programs and libraries of the package,
+* the dependencies of the package are computed from its programs and libraries, by `dpkg-shlibdeps` or `rpmbuild`.
   `depends` adds other ones, as [platform packages dependencies](#platform-packages-dependencies) (the entry with
   the distribution version wins over the one without). `{version}` in them is the version of the package, for the
-  packages made together (`ogon (= {version})`). A library found in the prefix but not packaged makes
-  `dpkg-shlibdeps` fail: package the artifact that installs it (`includeDeps`);
-* the version of the package is `<version>-<revision>~<distrib><distribVersion>` (`1.0.0-1~ubuntu24.04`), so that
-  packages for several distributions can go in the same repository. `distribSuffix=False` removes the suffix, a
-  string replaces it (`distribSuffix='bookworm'`);
-* `controlFields` gives other fields of the control file (`Conflicts`, `Provides`, `Homepage`...), `scripts` the
-  maintainer scripts (`preinst`, `postinst`, `prerm`, `postrm`), started with `#!/bin/sh` and `set -e` if they don't
-  have a `#!` line, `section` and `priority` their fields (`misc` and `optional`);
-* the files in `/etc` and `{prefix}/etc` are configuration files (dpkg keeps them when they were modified), an
-  `ldconfig` trigger is added when the package has libraries and the prefix is `/usr` or `/usr/local`;
+  packages made together (`ogon (= {version})`, `ogon = {version}` for rpm). A library found in the prefix but not
+  packaged makes `dpkg-shlibdeps` fail: package the artifact that installs it (`includeDeps`); for a rpm it's a
+  warning, about the requirements that no installed package provides;
+* the version of a `.deb` is `<version>-<revision>~<distrib><distribVersion>` (`1.0.0-1~ubuntu24.04`), so that
+  packages for several distributions can go in the same repository. A `.rpm` has the version `<version>` and the
+  release `<revision>.<dist>` (`1.0.0-1.fc45`, `1.0.0-1.el9`), an epoch is given in the version (`2:1.0.0`).
+  `distribSuffix=False` removes the suffix, a string replaces it (`distribSuffix='bookworm'`);
+* `controlFields` gives other fields of the control file (`Conflicts`, `Provides`, `Homepage`...), `section` and
+  `priority` its fields (`misc` and `optional`). For a rpm `rpmFields` gives other tags of the spec file (`URL`,
+  `Conflicts`, `Provides`...), the `Homepage` of `controlFields` is its `URL` by default, and `packageLicense` the
+  `License` (a SPDX expression, `LicenseRef-Unspecified` with a warning when it's missing);
+* `scripts` are the maintainer scripts (`preinst`, `postinst`, `prerm`, `postrm`), started with `#!/bin/sh` and
+  `set -e` if they don't have a `#!` line. A rpm has the scriptlets `pre`, `post`, `preun`, `postun`, `pretrans` and
+  `posttrans`, the Debian scripts are used for the missing ones (`postinst` for `post`...), mind that their
+  arguments differ (rpm gives the number of installed instances of the package);
+* the files in `/etc` and `{prefix}/etc` are configuration files (dpkg keeps them when they were modified, rpm
+  installs them with `%config(noreplace)`), a `.deb` gets an `ldconfig` trigger when it has libraries and the prefix
+  is `/usr` or `/usr/local` (the file triggers of glibc do it for rpm);
 * the programs and libraries of a release build are stripped (`strip=False` keeps their symbols), the files are
   owned by root and not writable by the group and the others;
 * the package is written in the `dist` directory of the project (`outputDir` to change it, it can use the format
-  strings), as `<packageName>_<version>_<arch>.deb`. It is built again when one of the packaged artifacts is
-  rebuilt or when the settings of the package change.
+  strings), as `<packageName>_<version>_<arch>.deb` or `<packageName>-<version>-<release>.<arch>.rpm`. It is built
+  again when one of the packaged artifacts is rebuilt or when the settings of the package change.
+
+A rpm is made with `rpmbuild` from a generated spec file (in the `rpm` directory of the build directory of the
+artifact), whose `%install` copies the staged files: no debuginfo package, the post-processing of rpm (stripping,
+compressing man pages, changing shebangs...) is disabled. The package owns its directories, except the ones owned by
+packages of the build machine (`/opt`, `/usr/bin`...).
 
 Several packages from the same artifacts, the development files apart:
 
@@ -497,9 +511,9 @@ ARTIFACTS += [
 ]
 ```
 
-Each package stages the artifacts again, then keeps its files. A library must be in the package of the programs
-linking with it (`dpkg-shlibdeps` only finds the libraries of the package), and two packages must not have the same
-file (dpkg refuses to install the second one).
+Each package stages the artifacts again, then keeps its files. For a `.deb` a library must be in the package of the
+programs linking with it (`dpkg-shlibdeps` only finds the libraries of the package), and two packages must not have
+the same file (dpkg and rpm refuse to install the second one).
 
 The staged install runs the install commands of the artifacts with `DESTDIR` set (and `INSTALL_ROOT` for qmake), `make`
 also gets them on its command line as some Makefiles set `DESTDIR`. `CargoBuildArtifact` installs with `--root`,
@@ -507,7 +521,7 @@ also gets them on its command line as some Makefiles set `DESTDIR`. `CargoBuildA
 `stagedInstallCmds(config, destdir)` and `stagedInstallEnv(destdir)`.
 
 `tests/packaging/packaging.accendino` packages a cmake library and program, a meson program using the library, and
-the data of a Makefile.
+the data of a Makefile, in a `.deb` or a `.rpm`.
 
 ## Tools for the build machine
 Some artifacts produce programs that are run during the build of others: `protoc` generates code from `.proto` files,

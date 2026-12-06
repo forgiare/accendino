@@ -1,6 +1,6 @@
 # End to end test of PackageArtifact: a cmake library and program, a meson program linking with the library and a
-# Makefile setting DESTDIR (like OpenSSL's), packaged in a .deb, and the development files of the library in
-# another one (files / excludeFiles)
+# Makefile setting DESTDIR (like OpenSSL's), packaged in a .deb (Debian, Ubuntu) or a .rpm (Fedora, Redhat), and the
+# development files of the library in another one (files / excludeFiles)
 #
 #   accendino --prefix=/opt/acctest packaging.accendino
 #
@@ -31,20 +31,21 @@ ARTIFACTS += [
         prepare_cmds=[['sh', '-c', 'sed "s|^PREFIX=.*|PREFIX={prefix}|" {srcdir}/Makefile > Makefile && cp {srcdir}/data.txt .']],
         build_target='all', install_target='install'),
 
-    PackageArtifact('acctest-deb', packaging_deps, includeDeps=True,
+    PackageArtifact('acctest-pkg', packaging_deps, includeDeps=True,
         packageName='acctest', version=getOption('packaging.version', '1.0.0'),
-        maintainer='Accendino tests <accendino@example.com>',
+        maintainer='Accendino tests <accendino@example.com>', packageLicense='MIT',
         description='accendino packaging test\nA library, two programs and some data.',
-        depends={'Ubuntu|Debian': ['base-files']},
+        depends={'Ubuntu|Debian': ['base-files'], 'Fedora|Redhat': ['filesystem']},
+        controlFields={'Homepage': 'https://github.com/forgiare/accendino'},
         scripts={'postinst': 'echo acctest installed\n'},
         excludeFiles=packaging_devFiles),
 
-    PackageArtifact('acctest-dev-deb', ['acchello'],
+    PackageArtifact('acctest-dev-pkg', ['acchello'],
         packageName='acctest-dev', version=getOption('packaging.version', '1.0.0'),
-        maintainer='Accendino tests <accendino@example.com>',
+        maintainer='Accendino tests <accendino@example.com>', packageLicense='MIT',
         description='accendino packaging test, development files\nThe header and pkg-config file of the library.',
-        depends={'Ubuntu|Debian': ['acctest (= {version})']},
+        depends={'Ubuntu|Debian': ['acctest (= {version})'], 'Fedora|Redhat': ['acctest = {version}']},
         files=packaging_devFiles),
 ]
 
-DEFAULT_TARGETS = 'acctest-deb,acctest-dev-deb'
+DEFAULT_TARGETS = 'acctest-pkg,acctest-dev-pkg'

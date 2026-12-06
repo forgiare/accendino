@@ -5,7 +5,8 @@ import unittest
 from accendino.builditems import BuildArtifact, CargoBuildArtifact, CARGO_INSTALL_SCRIPT
 from accendino.machine import Machine
 from accendino.packaging import PackageArtifact, debianVersion, debianDescription, debianControl, mergeDepends, \
-    parseShlibsDepends, isElfFile, isSharedLibrary, pathSelected
+    parseShlibsDepends, isElfFile, isSharedLibrary, pathSelected, rpmDistribSuffix, rpmEpochVersion, rpmRelease, \
+    specPath
 
 
 class TestPackagingHelpers(unittest.TestCase):
@@ -65,6 +66,24 @@ class TestPackagingHelpers(unittest.TestCase):
         self.assertFalse(pathSelected('/opt/x/bin/app', []))
 
 
+class TestRpmHelpers(unittest.TestCase):
+
+    def testVersions(self):
+        self.assertEqual(rpmDistribSuffix('Fedora', '45'), 'fc45')
+        self.assertEqual(rpmDistribSuffix('Redhat', '9.4'), 'el9')
+        self.assertIsNone(rpmDistribSuffix('Ubuntu', '24.04'))
+        self.assertEqual(rpmEpochVersion('2:1.0'), ('2', '1.0'))
+        self.assertEqual(rpmEpochVersion('1.0'), (None, '1.0'))
+        self.assertEqual(rpmRelease('1', 'fc45'), '1.fc45')
+        self.assertEqual(rpmRelease('', None), '1')
+
+    def testSpecPath(self):
+        self.assertEqual(specPath('/opt/x/bin/prog'), '/opt/x/bin/prog')
+        self.assertEqual(specPath('/opt/x/50%'), '/opt/x/50%%')
+        self.assertEqual(specPath('/opt/x/a[1]*'), '/opt/x/a\\[1\\]\\*')
+        self.assertEqual(specPath('/opt/x/with space'), '"/opt/x/with space"')
+
+
 class TestStagedInstall(unittest.TestCase):
 
     def testDefault(self):
@@ -108,11 +127,11 @@ class TestStagedInstall(unittest.TestCase):
 
 class TestPackageArtifact(unittest.TestCase):
 
-    def _artifact(self, distrib='Ubuntu', **kwargs):
+    def _artifact(self, distrib='Ubuntu', distribVersion='24.04', **kwargs):
         kwargs.setdefault('version', '1.0')
         kwargs.setdefault('maintainer', 'Me <me@example.com>')
         item = PackageArtifact('pkg', ['a'], **kwargs)
-        item.machine = Machine(distrib, '24.04', distrib, 'x86_64', 'x86_64')
+        item.machine = Machine(distrib, distribVersion, distrib, 'x86_64', 'x86_64')
         return item
 
     def testSettings(self):
@@ -122,7 +141,8 @@ class TestPackageArtifact(unittest.TestCase):
         self.assertEqual(self._artifact(distribSuffix='bookworm', revision='3').debianVersion(), '1.0-3~bookworm')
         self.assertIn('dpkg-dev', self._artifact().pkgs['Debian'])
 
-        self.assertFalse(self._artifact(distrib='Fedora')._checkSettings())
+        self.assertFalse(self._artifact(distrib='Arch')._checkSettings())
+        self.assertFalse(self._artifact(packageFormat='rpm')._checkSettings())
         self.assertFalse(self._artifact(packageName='Bad_Name')._checkSettings())
         self.assertFalse(self._artifact(version=None)._checkSettings())
         self.assertFalse(self._artifact(version='v1')._checkSettings())
@@ -236,3 +256,72 @@ class TestPackageArtifact(unittest.TestCase):
             PackageArtifact._fixPermissions(d)
             self.assertEqual(os.stat(sub).st_mode & 0o7777, 0o755)
             self.assertEqual(os.stat(f).st_mode & 0o7777, 0o755)
+
+
+class TestRpmPackageArtifact(unittest.TestCase):
+
+    def _artifact(self, distribVersion='45', **kwargs):
+        kwargs.setdefault('version', '1.0')
+        kwargs.setdefault('maintainer', 'Me <me@example.com>')
+        item = PackageArtifact('pkg', ['a'], **kwargs)
+        item.machine = Machine('Fedora', distribVersion, 'Fedora', 'x86_64', 'x86_64')
+        item.machine.prefix = '/opt/x'
+        return item
+
+    def testSettings(self):
+        self.assertTrue(self._artifact()._checkSettings())
+        self.assertEqual(self._artifact()._packageFormat(), 'rpm')
+        self.assertIn('rpm-build', self._artifact().pkgs['Fedora'])
+        self.assertEqual(self._artifact().rpmVersion(), '1.0-1.fc45')
+        self.assertEqual(self._artifact().packageVersion(), '1.0-1.fc45')
+        self.assertEqual(self._artifact(distribSuffix=False, revision='2').rpmVersion(), '1.0-2')
+        self.assertEqual(self._artifact()._packageFileName(), 'pkg-1.0-1.fc45.x86_64.rpm')
+        self.assertEqual(self._artifact(version='3:1.0')._packageFileName(), 'pkg-1.0-1.fc45.x86_64.rpm')
+        # rpm package names can have upper case letters and _
+        self.assertTrue(self._artifact(packageName='My_Pkg')._checkSettings())
+        self.assertTrue(self._artifact(scripts={'post': 'x', 'postinst': 'y'})._checkSettings())
+
+        self.assertFalse(self._artifact(version='1.0-2')._checkSettings())
+        self.assertFalse(self._artifact(revision='1-2')._checkSettings())
+        self.assertFalse(self._artifact(version='x:1.0')._checkSettings())
+        self.assertFalse(self._artifact(packageFormat='deb')._checkSettings())
+
+    def testScripts(self):
+        item = self._artifact(scripts={'postinst': 'a', 'post': 'b', 'prerm': 'c', 'pretrans': 'd'})
+        # the rpm scriptlet wins over the Debian script
+        self.assertEqual(item._rpmScripts(), {'post': 'b', 'preun': 'c', 'pretrans': 'd'})
+
+    def testSpec(self):
+        item = self._artifact(version='2:1.0', description='summary 100%\nlonger', packageLicense='MIT',
+                              depends={'Fedora': ['other = {version}']}, controlFields={'Homepage': 'https://x.org'},
+                              rpmFields={'Conflicts': 'oldpkg'},
+                              scripts={'postinst': 'echo hi', 'postun': '#!/usr/bin/python3\nprint(1)'})
+        with tempfile.TemporaryDirectory() as d:
+            for f in ('opt/x/bin/prog', 'opt/x/etc/x.conf', 'etc/x/y.conf', 'opt/x/lib64/libx.so.1'):
+                os.makedirs(os.path.dirname(os.path.join(d, f)), exist_ok=True)
+                with open(os.path.join(d, f), 'wt', encoding='utf8') as fd:
+                    fd.write('x\n')
+            os.symlink('libx.so.1', os.path.join(d, 'opt/x/lib64/libx.so'))
+
+            systemDirs = {'/opt': ['filesystem'], '/etc': ['filesystem'], '/opt/x': ['pkg']}
+            spec = item._rpmSpec(d, lambda p: systemDirs.get(p, []))
+
+            self.assertIn('Name: pkg\nEpoch: 2\nVersion: 1.0\nRelease: 1.fc45\nSummary: summary 100%%\n', spec)
+            self.assertIn('License: MIT\nPackager: Me <me@example.com>\n', spec)
+            self.assertIn('Conflicts: oldpkg\nURL: https://x.org\nRequires: other = 2:1.0-1.fc45\n', spec)
+            self.assertIn('%description\nlonger\n', spec)
+            self.assertIn(f"cp -a {d}/. %{{buildroot}}/", spec)
+
+            files = spec[spec.index('%files'):].split('\n\n')[0].splitlines()
+            # /opt/x was owned by an older version of the package
+            self.assertEqual(files, [
+                '%files', '%defattr(-,root,root,-)',
+                '%dir /etc/x', '%dir /opt/x', '%dir /opt/x/bin', '%dir /opt/x/etc', '%dir /opt/x/lib64',
+                '%config(noreplace) /etc/x/y.conf',
+                '/opt/x/bin/prog',
+                '%config(noreplace) /opt/x/etc/x.conf',
+                '/opt/x/lib64/libx.so',
+                '/opt/x/lib64/libx.so.1',
+            ])
+            self.assertIn('\n%post\necho hi\n', spec)
+            self.assertIn('\n%postun -p /usr/bin/python3\nprint(1)\n', spec)

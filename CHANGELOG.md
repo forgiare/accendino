@@ -5,7 +5,7 @@
 ### New features
 
 * `CargoBuildArtifact` has a `mode`: `install` (the default, `cargo install`), `capi` (cargo-c, as `capi=True`) and `workspace`, one `cargo build` of the packages of a workspace (`packages`) then their binaries and cdylib libraries installed, in other directories with `installs` and with other files (`extraInstalls`, using `{cargo_outdir}`)
-* added `PackageArtifact` to make a `.deb` package of the files installed by artifacts (Debian and Ubuntu for now), with the dependencies computed by `dpkg-shlibdeps`, see the "Binary packages" section of the manual
+* added `PackageArtifact` to make a `.deb` (Debian, Ubuntu) or `.rpm` (Fedora, Redhat) package of the files installed by artifacts, with the dependencies computed by `dpkg-shlibdeps` or `rpmbuild`, see the "Binary packages" section of the manual
 * `PackageArtifact`: `files` and `excludeFiles` select the installed files of the package (several packages from the same artifacts), `{version}` in `depends` is the version of the package
 * artifacts can install their files in a staging directory (`stagedInstallCmds()`, `stagedInstall()`), like with `DESTDIR`
 * `CargoBuildArtifact`: `cargoRunDir` is where cargo runs (`'{srcdir}'` to use the `.cargo/config.toml` of the sources), and the `extraEnv` values can use the format strings (`{prefix}`, ...)
