@@ -1,4 +1,5 @@
 import os
+import json
 import subprocess
 import pickle
 import shutil
@@ -598,6 +599,49 @@ class BuildArtifact(DepsBuildArtifact):
         ''' called when the prepare commands are going to run, settingsChanged is True when the environment or the
             commands differ from the ones of the last successful prepare '''
 
+    def stagedInstallCmds(self, _config, destdir: str) -> T.Optional[T.List[T.Tuple[T.List[str], str, str]]]:
+        ''' the commands installing the artifact under destdir instead of the root directory, like DESTDIR does: the
+            files of {prefix}/bin go in <destdir>/{prefix}/bin. The artifact must have been prepared (that sets its
+            build commands). Returns None when the artifact can't do it.
+
+            By default these are the install commands of build_cmds (the ones whose description starts with
+            'installing'), run with the environment of stagedInstallEnv(). cmake --install, meson install and the
+            Makefiles of autotools follow DESTDIR, make is also given DESTDIR (and INSTALL_ROOT for qmake) as
+            arguments, as some Makefiles set it (OpenSSL's for instance)
+        '''
+        ret = []
+        for cmd, path, cmddoc in self.build_cmds:
+            if not cmddoc.startswith('installing'):
+                continue
+
+            if cmd and os.path.basename(str(cmd[0])) in ('make', 'gmake',):
+                cmd = list(cmd) + [f'DESTDIR={destdir}', f'INSTALL_ROOT={destdir}']
+            ret.append((cmd, path, f'{cmddoc} in {destdir}'))
+        return ret
+
+    def stagedInstallEnv(self, destdir: str) -> T.Dict[str, str]:
+        ''' environment variables added to the ones of the artifact when running stagedInstallCmds() '''
+        return {'DESTDIR': destdir, 'INSTALL_ROOT': destdir}
+
+    def stagedInstall(self, config, destdir: str) -> bool:
+        ''' installs the artifact under destdir (see stagedInstallCmds()), it is prepared first if it wasn't by this
+            run (with --resume-from after it for instance) '''
+        if not self.build_cmds and not self.prepare(config):
+            logging.error(f'unable to prepare {self.name}')
+            return False
+
+        cmds = self.stagedInstallCmds(config, destdir)
+        if cmds is None:
+            logging.error(f'{self.name} can not be installed in a staging directory')
+            return False
+        if not cmds:
+            logging.warning(f'{self.name} has no install command')
+            return True
+
+        (env, _xkeys) = self._computeEnv(config, self.extraEnv)
+        env.update(self.stagedInstallEnv(destdir))
+        return self.runCommands(cmds, env, config)
+
     def createBuiltFile(self) -> bool:
         try:
             with open(self.builtFile, "wt", encoding='utf8') as f:
@@ -1136,6 +1180,13 @@ class MesonBuildArtifact(BuildArtifact):
             self.prepare_cmds.insert(0, ([self.mesonPath, 'configure', '--clearcache'], '{builddir}', 'clearing meson cache'))
 
 
+# copies the files given after the destination directory into it (the build commands of a cargo workspace)
+# copies the files in a directory, as `install` does: never writable by the group or the others, whatever the build's
+# umask (a module a root daemon loads, a library, must not be)
+CARGO_INSTALL_SCRIPT = ('import os, shutil, sys; os.umask(0o022); d = sys.argv[1]; os.makedirs(d, exist_ok=True)\n'
+                        'for f in sys.argv[2:]:\n'
+                        '    t = shutil.copy2(f, d); os.chmod(t, os.stat(t).st_mode & ~0o022)')
+
 RUST_ARCHS = {
     'x86_64': 'x86_64',
     'i686': 'i686',
@@ -1169,18 +1220,37 @@ class CargoBuildArtifact(BuildArtifact):
 
     ccacheMode = 'env'
 
+    MODES = ('install', 'capi', 'workspace',)
+
     def __init__(self, name, deps, srcObj: Source, cargoOpts=[], features=[], noDefaultFeatures=False, capi=False, locked=False,
                  parallelJobs=True, extraEnv={}, provides=[], pkgs={}, toolchainArtifacts='c', cargoProjectDir='{srcdir}',
-                 rustVersion: str = 'system', toolDeps=[], buildMachineOnly=False) -> None:
+                 rustVersion: str = 'system', toolDeps=[], buildMachineOnly=False, mode: str = None, packages=[],
+                 installs={}, extraInstalls=[], cargoRunDir='{builddir}') -> None:
         '''
             @param name: name of the build artifact
             @param deps: list of dependencies to other build artifacts
             @param srcObj: Source object for checking out code
-            @param cargoOpts: extra arguments given to cargo install (or cargo cinstall)
+            @param cargoOpts: extra arguments given to cargo install, cargo cinstall or cargo build
             @param features: cargo features to enable
             @param noDefaultFeatures: disable the default features of the crate
-            @param capi: the crate is a library exposing a C API, built and installed with cargo-c (headers, libraries
-                    and pkg-config files) instead of installing its binaries with cargo install
+            @param capi: same as mode='capi'
+            @param mode: how the crates are built and installed:
+                    * 'install' (the default): the binaries of the crate installed in {prefix}/bin with cargo install
+                    * 'capi': the crate is a library exposing a C API, built and installed with cargo-c (headers,
+                      libraries and pkg-config files)
+                    * 'workspace': one cargo build of the packages of a workspace, then their binaries installed in
+                      {prefix}/bin and their cdylib libraries in {prefix}/{libdir} ({prefix}/bin for the DLLs), see
+                      installs and extraInstalls
+            @param packages: in workspace mode, the packages to build (cargo build -p), the default members of the
+                    workspace when empty
+            @param installs: in workspace mode, where to install some binaries or libraries instead of the default
+                    location: the target name (a binary, a library, or the package of a library) gives the destination
+                    directory, or None to not install it
+            @param extraInstalls: in workspace mode, other files to install, as (file, destinationDirectory) tuples. The
+                    files can use {cargo_outdir}, the directory where cargo puts what it builds (headers, generated
+                    pkg-config files, ...)
+            @param cargoRunDir: the directory where cargo runs, the build directory by default. '{srcdir}' takes the
+                    .cargo/config.toml of the sources in account (cargo may update the Cargo.lock of the sources then)
             @param locked: build with the versions of Cargo.lock (--locked)
             @param parallelJobs: build with parallel jobs
             @param extraEnv: extra environment variable to use when running commands
@@ -1196,6 +1266,12 @@ class CargoBuildArtifact(BuildArtifact):
                              cross compiling
             @param buildMachineOnly: a tool only built for the build machine, when cross compiling deps to it go to native:
         '''
+        if mode is None:
+            mode = 'capi' if capi else 'install'
+        if mode not in self.MODES:
+            raise ValueError(f'unknown cargo mode {mode} for {name}, should be one of {", ".join(self.MODES)}')
+        capi = mode == 'capi'
+
         extra = {}
         if rustVersion == 'system':
             capiPkgs = ['cargo-c'] if capi else []
@@ -1221,6 +1297,11 @@ class CargoBuildArtifact(BuildArtifact):
         self.features = features
         self.noDefaultFeatures = noDefaultFeatures
         self.capi = capi
+        self.mode = mode
+        self.packages = packages[:]
+        self.installs = dict(installs)
+        self.extraInstalls = extraInstalls[:]
+        self.cargoRunDir = cargoRunDir
         self.locked = locked
         self.parallelJobs = parallelJobs
         self.cargoProjectDir = cargoProjectDir
@@ -1292,6 +1373,24 @@ class CargoBuildArtifact(BuildArtifact):
         config.registerTool('rust', ' '.join(line.split()[0] for line in p.stdout.splitlines() if line.strip()))
         return True
 
+    def _expandEnvValue(self, value, config):
+        ''' expands the format strings ({prefix}, {srcdir}, ...) of an extraEnv value, a value that isn't a valid
+            format string is kept as it is '''
+        if not isinstance(value, str) or '{' not in value:
+            return value
+        try:
+            return self._expandConfigInString(value, config)
+        except (KeyError, IndexError, ValueError):
+            return value
+
+    def cargoOutDir(self) -> str:
+        ''' the directory where cargo puts the binaries it builds (as a format string) '''
+        profileDir = 'debug' if self.buildType == 'debug' else 'release'
+        target = self.rustTarget()
+        if target:
+            return f'{{builddir}}/target/{target}/{profileDir}'
+        return f'{{builddir}}/target/{profileDir}'
+
     def prepare(self, config) -> bool:
         target = self.rustTarget()
 
@@ -1302,7 +1401,8 @@ class CargoBuildArtifact(BuildArtifact):
             # CC is the target compiler, crates compiling C code in build scripts for the build machine use HOST_CC
             if config.distribId != 'Windows':
                 extraEnv.update({'HOST_CC': 'cc', 'HOST_CXX': 'c++'})
-        extraEnv.update(self.userExtraEnv)
+        for k, v in self.userExtraEnv.items():
+            extraEnv[k] = self._expandEnvValue(v, config)
         self.extraEnv = extraEnv
 
         manifest = os.path.join(self.cargoProjectDir, 'Cargo.toml')
@@ -1311,7 +1411,7 @@ class CargoBuildArtifact(BuildArtifact):
             targetOpts += ['--locked']
 
         self.prepare_cmds = [
-            (['cargo', 'fetch', '--manifest-path', manifest] + targetOpts, '{builddir}', 'fetching crates')
+            (['cargo', 'fetch', '--manifest-path', manifest] + targetOpts, self.cargoRunDir, 'fetching crates')
         ]
 
         profile = 'dev' if self.buildType == 'debug' else 'release'
@@ -1325,6 +1425,29 @@ class CargoBuildArtifact(BuildArtifact):
         elif config.maxJobs:
             opts += ['-j', f'{config.maxJobs}']
 
+        if self.mode == 'workspace':
+            installs = self._workspaceInstalls(config, manifest)
+            if installs is None:
+                return False
+
+            pkgOpts = []
+            for p in self.packages:
+                pkgOpts += ['-p', p]
+            self.build_cmds = [
+                (['cargo', 'build', '--manifest-path', manifest] + pkgOpts + opts + self.cargoOpts, self.cargoRunDir,
+                 'building')
+            ]
+
+            outDir = self.cargoOutDir()
+            for f, dest in self.extraInstalls:
+                installs.setdefault(dest, []).append(f.replace('{cargo_outdir}', outDir))
+
+            for dest, files in installs.items():
+                self.build_cmds.append(([sys.executable, '-c', CARGO_INSTALL_SCRIPT, dest] + files, '{builddir}',
+                                        f'installing in {dest}'))
+
+            return BuildArtifact.prepare(self, config)
+
         if self.capi:
             cmd = ['cargo', 'cinstall', '--manifest-path', manifest, '--prefix', '{prefix_posix}',
                    '--libdir', '{libdir}']
@@ -1334,6 +1457,115 @@ class CargoBuildArtifact(BuildArtifact):
             cmd = ['cargo', 'install', '--path', self.cargoProjectDir, '--root', '{prefix}', '--force', '--no-track']
 
         self.build_cmds = [
-            (cmd + opts + self.cargoOpts, '{builddir}', 'building and installing')
+            (cmd + opts + self.cargoOpts, self.cargoRunDir, 'building and installing')
         ]
         return BuildArtifact.prepare(self, config)
+
+    def stagedInstallCmds(self, _config, destdir: str) -> T.Optional[T.List[T.Tuple[T.List[str], str, str]]]:
+        ''' cargo doesn't follow DESTDIR: cargo install gets <destdir>{prefix} as root, cargo cinstall --destdir and the
+            installs of a workspace are done in <destdir>/<directory> '''
+        ret = []
+        for cmd, path, cmddoc in self.build_cmds:
+            cmd = list(cmd)
+            if self.mode == 'workspace':
+                if not cmddoc.startswith('installing in'):
+                    continue
+                # [python, '-c', script, destinationDirectory, files...]
+                cmd[3] = destdir + cmd[3]
+            elif self.capi:
+                cmd += ['--destdir', destdir]
+            else:
+                rootIndex = cmd.index('--root') + 1
+                cmd[rootIndex] = destdir + '{prefix_posix}'
+            ret.append((cmd, path, f'installing in {destdir}'))
+        return ret
+
+    def _cargoMetadata(self, config, manifest: str):
+        ''' returns the metadata of the workspace (cargo metadata --no-deps), None on error '''
+        (env, _xkeys) = self._computeEnv(config, self.extraEnv)
+        cmd = ['cargo', 'metadata', '--format-version', '1', '--no-deps', '--manifest-path',
+               self._expandConfigInString(manifest, config)]
+        runDir = self._expandConfigForPath(self.cargoRunDir, config)
+        try:
+            p = subprocess.run(cmd, env=env, cwd=runDir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               check=False)
+        except OSError as e:
+            logging.error(f'unable to run cargo metadata for {self.name}: {e}')
+            return None
+        if p.returncode != 0:
+            logging.error(f'cargo metadata failed for {self.name}: {p.stderr.strip()}')
+            return None
+        try:
+            return json.loads(p.stdout)
+        except ValueError as e:
+            logging.error(f'unable to parse the output of cargo metadata for {self.name}: {e}')
+            return None
+
+    def _workspaceInstalls(self, config, manifest: str):
+        ''' computes the binaries and cdylib libraries of the built packages and where they are installed, returns a
+            dict destinationDirectory -> files, None on error '''
+        metadata = self._cargoMetadata(config, manifest)
+        if metadata is None:
+            return None
+
+        members = set(metadata.get('workspace_default_members') or metadata.get('workspace_members', []))
+        if self.packages:
+            wanted = set(self.packages)
+            packages = [p for p in metadata['packages'] if p['name'] in wanted]
+            missing = wanted - set(p['name'] for p in packages)
+            if missing:
+                logging.error(f'{self.name}: packages not found in the workspace: {", ".join(sorted(missing))}')
+                return None
+        else:
+            packages = [p for p in metadata['packages'] if p['id'] in members]
+
+        targetDistrib = self.machine.targetDistrib
+        windows = targetDistrib in ('Windows', 'mingw',)
+        toolchain = self.machine.toolchainObj.description if self.machine.toolchainObj else None
+        msvc = rustTriple(targetDistrib, self.machine.arch, toolchain).endswith('-msvc')
+
+        outDir = self.cargoOutDir()
+        features = set(self.features)
+        ret = {}
+        unused = set(self.installs.keys())
+
+        def add(names, files, defaultDest):
+            dest = defaultDest
+            for n in names:
+                if n in self.installs:
+                    dest = self.installs[n]
+                    unused.discard(n)
+                    break
+            if dest is None:
+                return
+            ret.setdefault(dest, [])
+            for f in files:
+                ret[dest].append(f'{outDir}/{f}')
+
+        for pkg in packages:
+            for t in pkg.get('targets', []):
+                required = t.get('required-features', [])
+                if required and not (self.features and set(required) <= features):
+                    continue
+
+                if 'bin' in t.get('kind', []):
+                    exe = '.exe' if windows else ''
+                    add([t['name']], [t['name'] + exe], '{prefix}/bin')
+
+                elif 'cdylib' in t.get('crate_types', []):
+                    libName = t['name'].replace('-', '_')
+                    names = [t['name'], libName, pkg['name']]
+                    if windows:
+                        # the DLL goes with the programs, its import library in libdir
+                        add(names, [f'{libName}.dll'], '{prefix}/bin')
+                        importLib = f'{libName}.dll.lib' if msvc else f'lib{libName}.dll.a'
+                        add(names, [importLib], '{prefix}/{libdir}')
+                    elif targetDistrib == 'Darwin':
+                        add(names, [f'lib{libName}.dylib'], '{prefix}/{libdir}')
+                    else:
+                        add(names, [f'lib{libName}.so'], '{prefix}/{libdir}')
+
+        if unused:
+            logging.warning(f'{self.name}: installs given for unknown targets: {", ".join(sorted(unused))}')
+
+        return ret

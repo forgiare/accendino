@@ -14,10 +14,13 @@ include('openh264')
 
 ffmpeg_pkgDeps = {
     UBUNTU_LIKE: ['libavcodec-dev', 'libavfilter-dev', 'libavformat-dev', 'libavutil-dev', 'libswscale-dev',
-                      'libavdevice-dev', 'libpostproc-dev'],
-    REDHAT_LIKE: ['libavcodec-free-devel', 'libswscale-free-devel'],
+                      'libavdevice-dev'],
+    REDHAT_LIKE: ['libavcodec-free-devel', 'libavfilter-free-devel', 'libavutil-free-devel', 'libswscale-free-devel'],
     'FreeBSD': ['ffmpeg'],
 }
+# libpostproc is gone since FFmpeg 8.0 (Ubuntu 26.04)
+if not checkDistrib('>= Ubuntu 26.04'):
+    ffmpeg_pkgDeps[UBUNTU_LIKE].append('libpostproc-dev')
 
 ffmpeg_fromSources = 'ffmpeg_forceBuild' in globals() or getOption('ffmpeg.fromSources', targetDistribId in ('mingw', 'Windows', 'Darwin',))
 

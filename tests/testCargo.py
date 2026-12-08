@@ -57,6 +57,92 @@ class TestCargo(unittest.TestCase):
         c = self._crossCommands(capi=True)
         self.assertEqual(c['build'][0][0][:2], ['cargo', 'cinstall'])
 
+    def testModes(self):
+        self.assertEqual(CargoBuildArtifact('item', [], None).mode, 'install')
+        self.assertEqual(CargoBuildArtifact('item', [], None, capi=True).mode, 'capi')
+        self.assertTrue(CargoBuildArtifact('item', [], None, mode='capi').capi)
+        self.assertEqual(CargoBuildArtifact('item', [], None, mode='workspace').mode, 'workspace')
+        with self.assertRaises(ValueError):
+            CargoBuildArtifact('item', [], None, mode='nope')
+
+    METADATA = {
+        'packages': [
+            {'name': 'app', 'id': 'app-id', 'targets': [
+                {'name': 'app', 'kind': ['bin'], 'crate_types': ['bin']},
+                {'name': 'helper', 'kind': ['bin'], 'crate_types': ['bin']},
+                {'name': 'extra', 'kind': ['bin'], 'crate_types': ['bin'], 'required-features': ['x']},
+                {'name': 'build-script-build', 'kind': ['custom-build'], 'crate_types': ['bin']},
+            ]},
+            {'name': 'my-lib', 'id': 'lib-id', 'targets': [
+                {'name': 'my_lib', 'kind': ['cdylib', 'rlib'], 'crate_types': ['cdylib', 'rlib']},
+            ]},
+            {'name': 'other', 'id': 'other-id', 'targets': [
+                {'name': 'other', 'kind': ['bin'], 'crate_types': ['bin']},
+            ]},
+        ],
+        'workspace_members': ['app-id', 'lib-id', 'other-id'],
+        'workspace_default_members': ['app-id', 'lib-id'],
+    }
+
+    def _workspaceCommands(self, machine, **kwargs):
+        config = AccendinoConfig()
+        config.distribId = machine.distribId
+        item = CargoBuildArtifact('item', [], None, mode='workspace', **kwargs)
+        item.machine = machine
+        if machine.targetDistrib == 'mingw':
+            item.machine.toolchainObj = MingwToolChain(config, item.machine)
+        item.buildType = 'release'
+
+        captured = {}
+        def fakePrepare(self, _config):
+            captured.update(prepare=self.prepare_cmds, build=self.build_cmds, env=self.extraEnv)
+            return True
+
+        with mock.patch.object(BuildArtifact, 'prepare', fakePrepare), \
+             mock.patch.object(CargoBuildArtifact, '_cargoMetadata', lambda *_args: self.METADATA), \
+             mock.patch.object(CargoBuildArtifact, '_expandConfigInString', lambda _self, s, _c: s.replace('{prefix}', '/p')):
+            self.assertTrue(item.prepare(config))
+        installs = {}
+        for cmd, _path, _doc in captured['build'][1:]:
+            installs[cmd[3]] = cmd[4:]
+        return captured, installs
+
+    def testWorkspace(self):
+        machine = Machine('Ubuntu', '24.04', 'Ubuntu', 'x86_64', 'x86_64')
+        c, installs = self._workspaceCommands(machine, cargoRunDir='{srcdir}', extraEnv={'PFX': '{prefix}', 'J': '{"a": 1}'},
+                                              installs={'helper': '{prefix}/lib/app'},
+                                              extraInstalls=[('{cargo_outdir}/pkgconfig/my-lib.pc', '{prefix}/{libdir}/pkgconfig')])
+        self.assertEqual(c['prepare'][0][1], '{srcdir}')
+        build, buildDir, _doc = c['build'][0]
+        self.assertEqual(build[:2], ['cargo', 'build'])
+        self.assertNotIn('-p', build)
+        self.assertEqual(buildDir, '{srcdir}')
+        self.assertEqual(c['env']['PFX'], '/p')
+        self.assertEqual(c['env']['J'], '{"a": 1}')
+
+        out = '{builddir}/target/release'
+        self.assertEqual(installs, {
+            '{prefix}/bin': [f'{out}/app'],
+            '{prefix}/lib/app': [f'{out}/helper'],
+            '{prefix}/{libdir}': [f'{out}/libmy_lib.so'],
+            '{prefix}/{libdir}/pkgconfig': [f'{out}/pkgconfig/my-lib.pc'],
+        })
+
+        # selected packages, a library not installed, a binary with its required feature
+        c, installs = self._workspaceCommands(machine, packages=['app', 'other'], features=['x'], installs={'my-lib': None})
+        build = c['build'][0][0]
+        self.assertEqual(build[build.index('-p') + 1], 'app')
+        self.assertEqual(installs, {'{prefix}/bin': [f'{out}/app', f'{out}/helper', f'{out}/extra', f'{out}/other']})
+
+    def testWorkspaceMingw(self):
+        machine = Machine('Fedora', '42', 'mingw', 'x86_64', 'x86_64')
+        _c, installs = self._workspaceCommands(machine, packages=['app', 'my-lib'])
+        out = '{builddir}/target/x86_64-pc-windows-gnu/release'
+        self.assertEqual(installs, {
+            '{prefix}/bin': [f'{out}/app.exe', f'{out}/helper.exe', f'{out}/my_lib.dll'],
+            '{prefix}/{libdir}': [f'{out}/libmy_lib.dll.a'],
+        })
+
 
 if __name__ == '__main__':
     unittest.main()
